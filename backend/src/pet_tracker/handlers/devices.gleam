@@ -2,6 +2,7 @@ import gleam/json
 import pet_tracker/db
 import pet_tracker/db/devices
 import pet_tracker/domain/device
+import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
 
@@ -10,7 +11,10 @@ pub fn create(request: Request, context: Context) -> Response {
   use payload <- web.require_json(request, device.request_decoder())
   use new <- web.require_valid(device.validate(payload))
   case devices.create(context.db, new) {
-    Ok(created) -> web.json_response(device.to_json(created), 201)
+    Ok(created) -> {
+      pubsub.publish(context.pubsub, pubsub.DeviceCreated(created))
+      web.json_response(device.to_json(created), 201)
+    }
     Error(db.Conflict) ->
       web.conflict("A device with this hardware_id already exists")
     Error(error) -> web.database_error(error)
@@ -38,7 +42,10 @@ pub fn show(context: Context, raw_id: String) -> Response {
 pub fn delete(context: Context, raw_id: String) -> Response {
   use id <- web.require_uuid(raw_id, "Device id")
   case devices.delete(context.db, id) {
-    Ok(Nil) -> wisp.no_content()
+    Ok(Nil) -> {
+      pubsub.publish(context.pubsub, pubsub.DeviceDeleted(id))
+      wisp.no_content()
+    }
     Error(db.NotFound) -> web.not_found("Device not found")
     Error(error) -> web.database_error(error)
   }

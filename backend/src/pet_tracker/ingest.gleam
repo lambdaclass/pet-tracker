@@ -4,6 +4,7 @@
 //// single transaction, so the telemetry row, the per-zone state and any
 //// alerts are committed together or not at all.
 
+import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -24,6 +25,20 @@ pub type Ingested {
     geofence_status: List(ZoneStatus),
     alerts_triggered: List(Alert),
   )
+}
+
+/// The JSON fields describing an ingested point. Shared by the
+/// `POST /api/v1/telemetry` response and the WebSocket `telemetry` event so
+/// both always carry the same shape.
+pub fn to_json_fields(ingested: Ingested) -> List(#(String, Json)) {
+  [
+    #("telemetry", telemetry.to_json(ingested.telemetry)),
+    #(
+      "geofence_status",
+      json.array(ingested.geofence_status, geofence.status_to_json),
+    ),
+    #("alerts_triggered", json.array(ingested.alerts_triggered, alert.to_json)),
+  ]
 }
 
 /// Store a telemetry point and update geofence state.

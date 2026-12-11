@@ -12,6 +12,9 @@ RUN gleam deps download
 
 COPY src ./src
 COPY test ./test
+# priv/static holds the live map; it must be present before the export so it is
+# bundled into the shipment, where wisp.priv_directory("pet_tracker") finds it.
+COPY priv ./priv
 RUN gleam build --warnings-as-errors \
  && gleam export erlang-shipment
 

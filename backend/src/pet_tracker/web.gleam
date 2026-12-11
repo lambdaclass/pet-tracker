@@ -2,6 +2,7 @@
 //// request parsing and JSON responses.
 
 import gleam/dynamic/decode.{type Decoder}
+import gleam/erlang/process.{type Subject}
 import gleam/http.{type Method}
 import gleam/http/response
 import gleam/json.{type Json}
@@ -11,11 +12,18 @@ import pet_tracker/db.{type DbError}
 import pet_tracker/db/devices
 import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/uuid.{type Uuid}
+import pet_tracker/pubsub
 import pog
 import wisp.{type Request, type Response}
 
 pub type Context {
-  Context(db: pog.Connection)
+  Context(
+    db: pog.Connection,
+    /// Live update broadcaster; handlers publish after successful writes.
+    pubsub: Subject(pubsub.Message),
+    /// Absolute path of `priv/static`, served under `/static`.
+    static_dir: String,
+  )
 }
 
 pub fn middleware(

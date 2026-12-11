@@ -5,16 +5,29 @@ Registers a device, creates a 150 m safe zone, walks the "pet" out of the
 zone and back in, and asserts that ingestion, PostGIS geofencing alerts and
 time-series history queries behave as expected.
 
+With --verify-ws it also listens on the live WebSocket endpoints (using a
+minimal RFC 6455 client built on the standard library) and asserts that every
+change is broadcast: the device, its safe zone and all telemetry events on
+/api/v1/ws, and only this device's events on /api/v1/devices/:id/ws.
+
 Uses only the Python 3 standard library. Exits 0 when every check passes and
 1 on the first failure.
 
     python3 scripts/simulate_collar.py --base-url http://localhost:8080 --interval 0
+    python3 scripts/simulate_collar.py --interval 0 --verify-ws
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import math
+import os
+import queue
+import socket
+import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -98,6 +111,229 @@ class Api:
         return payload
 
 
+# WebSocket client -------------------------------------------------------------
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_TIMEOUT = 10.0
+OP_CONTINUATION, OP_TEXT, OP_BINARY = 0x0, 0x1, 0x2
+OP_CLOSE, OP_PING, OP_PONG = 0x8, 0x9, 0xA
+
+
+class WebSocketError(Exception):
+    """Raised when the WebSocket handshake or framing fails."""
+
+
+class WebSocketClient:
+    """A minimal RFC 6455 client: text/binary messages, ping/pong and close.
+
+    Only plain ws:// is supported, which is all the simulator needs.
+    """
+
+    def __init__(self, url, timeout=WS_TIMEOUT):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "ws":
+            raise WebSocketError(f"unsupported WebSocket URL {url!r} (only ws://)")
+        host, port = parts.hostname, parts.port or 80
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        self.closing = False
+        self._buffer = b""
+        self._send_lock = threading.Lock()
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_header = host if parts.port is None else f"{host}:{port}"
+        self.sock.sendall(
+            (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host_header}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        status, headers = self._read_handshake()
+        if status != 101:
+            body = self._buffer.decode("utf-8", errors="replace").strip()
+            raise WebSocketError(f"handshake for {path} failed: HTTP {status} {body}")
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest())
+        if headers.get("sec-websocket-accept") != accept.decode("ascii"):
+            raise WebSocketError("handshake failed: wrong Sec-WebSocket-Accept")
+        # From here on, reads wake up every second so close() can stop them.
+        self.sock.settimeout(1.0)
+
+    def _read_handshake(self):
+        while b"\r\n\r\n" not in self._buffer:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise WebSocketError("connection closed during the handshake")
+            self._buffer += chunk
+        head, self._buffer = self._buffer.split(b"\r\n\r\n", 1)
+        status_line, *lines = head.decode("iso-8859-1").split("\r\n")
+        fields = status_line.split(" ", 2)
+        status = int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
+        headers = {}
+        for line in lines:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        if status != 101:
+            # Error responses carry a short JSON body; read it for the message.
+            length = int(headers.get("content-length", "0") or 0)
+            while len(self._buffer) < length:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    break
+                self._buffer += chunk
+        return status, headers
+
+    def _recv_exact(self, size):
+        while len(self._buffer) < size:
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                if self.closing:
+                    raise WebSocketError("closed by client") from None
+                continue
+            if not chunk:
+                raise WebSocketError("connection closed by the server")
+            self._buffer += chunk
+        data, self._buffer = self._buffer[:size], self._buffer[size:]
+        return data
+
+    def _send_frame(self, opcode, payload):
+        # Client-to-server frames must be masked (RFC 6455 section 5.3).
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+        elif length < 1 << 16:
+            header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+        masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        with self._send_lock:
+            self.sock.sendall(header + mask + masked)
+
+    def send_text(self, text):
+        self._send_frame(OP_TEXT, text.encode("utf-8"))
+
+    def recv_message(self):
+        """Return the next data message, answering pings along the way."""
+        opcode, fragments = None, []
+        while True:
+            first, second = self._recv_exact(2)
+            fin, frame_opcode = first & 0x80, first & 0x0F
+            if second & 0x80:
+                raise WebSocketError("server frames must not be masked")
+            length = second & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            payload = self._recv_exact(length)
+
+            if frame_opcode == OP_PING:
+                self._send_frame(OP_PONG, payload)
+            elif frame_opcode == OP_PONG:
+                pass
+            elif frame_opcode == OP_CLOSE:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1005
+                raise WebSocketError(f"server closed the connection (code {code})")
+            elif frame_opcode in (OP_TEXT, OP_BINARY):
+                opcode, fragments = frame_opcode, [payload]
+            elif frame_opcode == OP_CONTINUATION and opcode is not None:
+                fragments.append(payload)
+            else:
+                raise WebSocketError(f"unexpected frame opcode {frame_opcode}")
+
+            if fin and opcode is not None and frame_opcode not in (OP_PING, OP_PONG):
+                data = b"".join(fragments)
+                return data.decode("utf-8") if opcode == OP_TEXT else data
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        try:
+            self._send_frame(OP_CLOSE, struct.pack("!H", 1000))
+        except OSError:
+            pass
+
+
+class WebSocketListener:
+    """Connects on a background thread and queues every JSON message received."""
+
+    def __init__(self, url):
+        self.url = url
+        self.client = None
+        self._inbox = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name=f"ws {url}", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            self.client = WebSocketClient(self.url)
+            while True:
+                self._inbox.put(json.loads(self.client.recv_message()))
+        except Exception as error:  # Reported to the main thread by next().
+            self._inbox.put(error)
+
+    def next(self, timeout=WS_TIMEOUT):
+        try:
+            item = self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            raise CheckFailed(f"{self.url}: no WebSocket message within {timeout:.0f} s") from None
+        if isinstance(item, Exception):
+            raise CheckFailed(f"{self.url}: {item}")
+        return item
+
+    def collect_until(self, done, timeout=WS_TIMEOUT):
+        """Return messages up to and including the first one where done(message)."""
+        deadline = time.monotonic() + timeout
+        received = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                kinds = [message.get("type") for message in received]
+                raise CheckFailed(f"{self.url}: expected event not received; got {kinds}")
+            message = self.next(timeout=remaining)
+            received.append(message)
+            if done(message):
+                return received
+
+    def send_text(self, text):
+        self.client.send_text(text)
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
+
+
+def ws_url(base_url, path):
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.scheme != "http":
+        raise CheckFailed("--verify-ws supports http:// base URLs only")
+    return urllib.parse.urlunsplit(("ws", parts.netloc, path, "", ""))
+
+
+def open_listener(base_url, path):
+    listener = WebSocketListener(ws_url(base_url, path))
+    first = listener.next()
+    check(first == {"type": "connected"}, f"{path}: expected a connected frame first, got {first}")
+    return listener
+
+
+def event_device_id(message):
+    kind = message.get("type")
+    if kind == "device_created":
+        return message["device"]["id"]
+    if kind == "safe_zone_created":
+        return message["safe_zone"]["device_id"]
+    if kind == "telemetry":
+        return message["telemetry"]["device_id"]
+    return message.get("device_id")
+
+
 def decode(raw):
     if not raw:
         return None
@@ -124,6 +360,19 @@ def run(args):
     check(health.get("status") == "ok", f"unexpected health payload: {health}")
     ok(f"status={health['status']} database={health['database']}")
 
+    listeners = []
+    try:
+        if args.verify_ws:
+            step("Open WebSocket /api/v1/ws (all devices)")
+            listeners.append(open_listener(args.base_url, "/api/v1/ws"))
+            ok("connected")
+        scenario(api, args, hardware_id, listeners)
+    finally:
+        for listener in listeners:
+            listener.close()
+
+
+def scenario(api, args, hardware_id, listeners):
     step(f"Register device {args.device_name!r} ({hardware_id})")
     device = api.expect(
         201,
@@ -134,6 +383,12 @@ def run(args):
     device_id = device["id"]
     check(device["hardware_id"] == hardware_id, f"unexpected device: {device}")
     ok(f"device id {device_id}")
+
+    if args.verify_ws:
+        path = f"/api/v1/devices/{device_id}/ws"
+        step(f"Open WebSocket {path} (this device only)")
+        listeners.append(open_listener(args.base_url, path))
+        ok("connected")
 
     step(f"Create a {ZONE_RADIUS_M:.0f} m safe zone around {ZONE_CENTER}")
     zone = api.expect(
@@ -159,6 +414,7 @@ def run(args):
         seconds=STEP_SECONDS * (len(ROUTE) + 1)
     )
     sent = []
+    responses = []
     for index, ((dlat, dlng), expect_inside, expect_alert) in enumerate(ROUTE):
         lat = round(ZONE_CENTER[0] + dlat, 6)
         lng = round(ZONE_CENTER[1] + dlng, 6)
@@ -183,6 +439,7 @@ def run(args):
             },
         )
         sent.append({"recorded_at": recorded_at, "latitude": lat, "longitude": lng})
+        responses.append(result)
 
         statuses = result["geofence_status"]
         check(len(statuses) == 1, f"point {index + 1}: expected 1 zone status, got {statuses}")
@@ -257,7 +514,120 @@ def run(args):
     for alert in alerts:
         ok(f"{alert['recorded_at']} {alert['alert_type']}: {alert['message']}")
 
+    if args.verify_ws:
+        all_devices, this_device = listeners
+        verify_websockets(api, args, hardware_id, device, zone, responses, all_devices, this_device)
+
     print(f"\nPASS: all checks succeeded for device {device_id}")
+
+
+def verify_websockets(api, args, hardware_id, device, zone, responses, all_devices, this_device):
+    device_id = device["id"]
+
+    # A second, short-lived device produces every event type, including the
+    # deletions, and must not leak into the device-scoped socket.
+    step("Create, update and delete a decoy device")
+    decoy = api.expect(
+        201,
+        "POST",
+        "/api/v1/devices",
+        body={"name": f"{args.device_name} decoy", "hardware_id": f"{hardware_id}-decoy"},
+    )
+    decoy_id = decoy["id"]
+    decoy_zone = api.expect(
+        201,
+        "POST",
+        f"/api/v1/devices/{decoy_id}/safe-zones",
+        body={
+            "name": "Decoy Yard",
+            "center_lat": ZONE_CENTER[0],
+            "center_lng": ZONE_CENTER[1],
+            "radius_m": ZONE_RADIUS_M,
+        },
+    )
+    api.expect(
+        201,
+        "POST",
+        "/api/v1/telemetry",
+        body={
+            "device_id": decoy_id,
+            "recorded_at": iso(datetime.now(timezone.utc).replace(microsecond=0)),
+            "latitude": ZONE_CENTER[0] + 0.0001,
+            "longitude": ZONE_CENTER[1] - 0.0001,
+        },
+    )
+    api.expect(204, "DELETE", f"/api/v1/devices/{decoy_id}/safe-zones/{decoy_zone['id']}")
+    api.expect(204, "DELETE", f"/api/v1/devices/{decoy_id}")
+    ok(f"decoy {decoy_id}: created, zone added, 1 point, zone deleted, device deleted")
+
+    step("WebSocket /api/v1/ws received every event")
+    events = all_devices.collect_until(
+        lambda m: m.get("type") == "device_deleted" and m.get("device_id") == decoy_id
+    )
+    mine = [m for m in events if event_device_id(m) == device_id]
+    kinds = [m["type"] for m in mine]
+    expected_kinds = ["device_created", "safe_zone_created"] + ["telemetry"] * len(ROUTE)
+    check(kinds == expected_kinds, f"expected {expected_kinds}, got {kinds}")
+    check(
+        mine[0] == {"type": "device_created", "device": device},
+        f"device_created does not match the REST response: {mine[0]}",
+    )
+    ok(f"device_created     {device['name']} ({device['hardware_id']})")
+    check(
+        mine[1] == {"type": "safe_zone_created", "safe_zone": zone},
+        f"safe_zone_created does not match the REST response: {mine[1]}",
+    )
+    ok(f"safe_zone_created  {zone['name']} r={zone['radius_m']:.0f} m")
+    check_telemetry_events(mine[2:], responses)
+
+    decoy_kinds = [m["type"] for m in events if event_device_id(m) == decoy_id]
+    expected_decoy = [
+        "device_created",
+        "safe_zone_created",
+        "telemetry",
+        "safe_zone_deleted",
+        "device_deleted",
+    ]
+    check(decoy_kinds == expected_decoy, f"decoy events: expected {expected_decoy}, got {decoy_kinds}")
+    ok(f"decoy events       {', '.join(decoy_kinds)}")
+
+    path = f"/api/v1/devices/{device_id}/ws"
+    step(f"WebSocket {path} received only this device's events")
+    # The pong is queued behind every event already published to this
+    # connection, so it marks the end of the stream deterministically.
+    this_device.send_text("ping")
+    scoped = this_device.collect_until(lambda m: m.get("type") == "pong")[:-1]
+    foreign = [m for m in scoped if event_device_id(m) != device_id]
+    check(not foreign, f"device-scoped socket received other devices' events: {foreign}")
+    scoped_kinds = [m["type"] for m in scoped]
+    expected_scoped = ["safe_zone_created"] + ["telemetry"] * len(ROUTE)
+    check(scoped_kinds == expected_scoped, f"expected {expected_scoped}, got {scoped_kinds}")
+    check(scoped[0] == mine[1], f"safe_zone_created differs between sockets: {scoped[0]}")
+    check(scoped[1:] == mine[2:], "telemetry events differ between the two sockets")
+    ok(f"{len(scoped)} events for this device, 0 of the decoy's 5; ping answered with pong")
+
+
+def check_telemetry_events(events, responses):
+    for index, (event, response, (_, expect_inside, expect_alert)) in enumerate(
+        zip(events, responses, ROUTE)
+    ):
+        check(
+            event == {"type": "telemetry", **response},
+            f"telemetry event {index + 1} does not match the REST response:\n"
+            f"  event:    {event}\n  response: {response}",
+        )
+        inside = event["geofence_status"][0]["inside"]
+        alert_types = [alert["alert_type"] for alert in event["alerts_triggered"]]
+        check(inside is expect_inside, f"telemetry event {index + 1}: inside={inside}")
+        check(
+            alert_types == ([expect_alert] if expect_alert else []),
+            f"telemetry event {index + 1}: alerts {alert_types}",
+        )
+        point = event["telemetry"]
+        ok(
+            f"telemetry #{index + 1}       ({point['latitude']}, {point['longitude']}) "
+            f"{'inside ' if inside else 'outside'} alert={alert_types[0] if alert_types else '-'}"
+        )
 
 
 def main():
@@ -273,6 +643,11 @@ def main():
     parser.add_argument(
         "--hardware-id",
         help="collar hardware id (default: a unique generated id)",
+    )
+    parser.add_argument(
+        "--verify-ws",
+        action="store_true",
+        help="also verify the live WebSocket events (adds a short-lived decoy device)",
     )
     args = parser.parse_args()
     # Keep progress output ordered with the FAIL line on stderr when piped.

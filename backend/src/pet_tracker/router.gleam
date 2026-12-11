@@ -1,4 +1,5 @@
 import gleam/http.{Delete, Get, Post}
+import gleam/http/request
 import pet_tracker/handlers/alerts
 import pet_tracker/handlers/devices
 import pet_tracker/handlers/health
@@ -11,6 +12,19 @@ pub fn handle_request(request: Request, context: Context) -> Response {
   use request <- web.middleware(request)
 
   case wisp.path_segments(request), request.method {
+    // Live map frontend. HEAD is answered as GET by the middleware.
+    [], Get -> serve_index(request, context)
+    [], _ -> web.method_not_allowed([Get])
+
+    ["static", ..], Get ->
+      wisp.serve_static(
+        request,
+        under: "/static",
+        from: context.static_dir,
+        next: fn() { web.not_found("Not found") },
+      )
+    ["static", ..], _ -> web.method_not_allowed([Get])
+
     ["health"], Get -> health.show(context)
     ["health"], _ -> web.method_not_allowed([Get])
 
@@ -50,4 +64,12 @@ pub fn handle_request(request: Request, context: Context) -> Response {
 
     _, _ -> web.not_found("Not found")
   }
+}
+
+/// Serve `priv/static/index.html` for `GET /`, reusing `serve_static` for the
+/// content type and ETag handling.
+fn serve_index(request: Request, context: Context) -> Response {
+  let index = request.Request(..request, path: "/static/index.html")
+  use <- wisp.serve_static(index, under: "/static", from: context.static_dir)
+  web.not_found("Not found")
 }

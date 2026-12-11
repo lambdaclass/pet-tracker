@@ -2,6 +2,7 @@ import gleam/json
 import pet_tracker/db
 import pet_tracker/db/safe_zones
 import pet_tracker/domain/safe_zone
+import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
 
@@ -11,7 +12,10 @@ pub fn create(request: Request, context: Context, raw_id: String) -> Response {
   use payload <- web.require_json(request, safe_zone.request_decoder())
   use new <- web.require_valid(safe_zone.validate(payload))
   case safe_zones.create(context.db, device_id, new) {
-    Ok(zone) -> web.json_response(safe_zone.to_json(zone), 201)
+    Ok(zone) -> {
+      pubsub.publish(context.pubsub, pubsub.SafeZoneCreated(zone))
+      web.json_response(safe_zone.to_json(zone), 201)
+    }
     Error(db.NotFound) -> web.not_found("Device not found")
     Error(error) -> web.database_error(error)
   }
@@ -38,7 +42,13 @@ pub fn delete(
   use device_id <- web.require_uuid(raw_device_id, "Device id")
   use zone_id <- web.require_uuid(raw_zone_id, "Safe zone id")
   case safe_zones.delete(context.db, device_id, zone_id) {
-    Ok(Nil) -> wisp.no_content()
+    Ok(Nil) -> {
+      pubsub.publish(
+        context.pubsub,
+        pubsub.SafeZoneDeleted(device_id:, safe_zone_id: zone_id),
+      )
+      wisp.no_content()
+    }
     Error(db.NotFound) -> web.not_found("Safe zone not found")
     Error(error) -> web.database_error(error)
   }

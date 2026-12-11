@@ -3,10 +3,15 @@
 Telemetry backend for the pet-tracker GPS collar. It ingests GPS fixes, stores
 them in a TimescaleDB hypertable, evaluates circular safe zones with PostGIS,
 raises alerts when a pet leaves or re-enters a zone, and serves latest
-position, history, and alerts over a JSON API.
+position, history, and alerts over a JSON API. Changes are pushed live over
+WebSockets, and a built-in OpenStreetMap web map shows every collar in real
+time.
 
 - **Language/runtime:** [Gleam](https://gleam.run) on the BEAM (Erlang/OTP 28)
-- **HTTP:** `mist` + `wisp`
+- **HTTP:** `mist` + `wisp`; WebSockets via `mist`, fanned out by a supervised
+  OTP PubSub actor
+- **Web map:** static HTML/CSS/JS served from `priv/static/`, using Leaflet
+  1.9.4 and OpenStreetMap tiles (no Node.js or build step)
 - **Database:** PostgreSQL 17 + TimescaleDB + PostGIS
   (`timescale/timescaledb-ha:pg17-all`) through `pog`
 
@@ -32,6 +37,8 @@ services are healthy:
 curl http://localhost:8080/health
 # {"status":"ok","database":"connected"}
 ```
+
+Then open the live map at <http://localhost:8080/>.
 
 Stop the stack with `docker compose down`, or `docker compose down -v` to also
 delete the database volume.
@@ -82,17 +89,139 @@ It exits `0` when every check passes and `1` on the first failure.
 ```sh
 python3 scripts/simulate_collar.py                  # 0.3 s between points
 python3 scripts/simulate_collar.py --interval 0     # as fast as possible
+python3 scripts/simulate_collar.py --interval 1     # slow enough to watch on the live map
+python3 scripts/simulate_collar.py --interval 0 --verify-ws   # also verify WebSocket events
 python3 scripts/simulate_collar.py --base-url http://localhost:8080 \
   --device-name Luna --hardware-id collar-001
 ```
 
+`--verify-ws` adds WebSocket checks. The simulator uses a small RFC 6455
+client built on the Python standard library. It:
+
+1. Opens `/api/v1/ws` before registering the device, and
+   `/api/v1/devices/:id/ws` right after.
+2. Runs the scenario above.
+3. Creates a short-lived decoy device, adds a zone and a point to it, then
+   deletes both.
+4. Asserts that `/api/v1/ws` received `device_created`, `safe_zone_created` and
+   all 8 `telemetry` events for the device, each identical to the REST response
+   plus a `type` field, including the `exited_safe_zone` and
+   `entered_safe_zone` alerts. It must also have received all five of the
+   decoy's events.
+5. Asserts that the device-scoped socket received this device's events and none
+   of the decoy's. A final `ping` → `pong` round trip marks the end of its
+   stream.
+
+## Live map
+
+Open <http://localhost:8080/> in a browser, then run the simulator slowly
+enough to watch:
+
+```sh
+python3 scripts/simulate_collar.py --interval 1
+```
+
+The page is served by the Gleam application itself from `priv/static/`
+(`index.html`, `styles.css`, `app.js`). It loads Leaflet 1.9.4 from unpkg
+(pinned with SRI hashes) and standard OpenStreetMap raster tiles, so the
+browser needs internet access.
+
+- **Connection indicator:** shows `Connected`, `Reconnecting...` (exponential
+  backoff from 0.5 s up to 10 s) or `Disconnected` (browser offline).
+- **Devices panel:** a card per device with a status badge (`Inside`,
+  `Outside`, or `No fix`), battery, distance to the nearest safe zone center,
+  and time of the last fix. Click a card to select the device and zoom to it.
+  `Follow` (on by default) keeps the selected device centered as fixes arrive;
+  dragging the map turns it off.
+- **Map:** a colored marker per device with a details popup, the GPS trail,
+  an accuracy ring, and safe zone circles drawn at their real radius. A zone
+  is green while its device is inside it and red while it is outside.
+- **Live alerts:** newest first. `exited_safe_zone` alerts are red and
+  `entered_safe_zone` alerts are green.
+
+If the page is opened before any device exists, it shows the simulator command
+and centers on the first safe zone or fix that arrives.
+
+On every (re)connect the page loads a full snapshot over REST: devices, safe
+zones, the last 6 hours of history (at most 5000 points), and recent alerts.
+After that, WebSocket events keep it current. Events that arrive while the
+snapshot loads are buffered and replayed. Every API string is rendered with
+`textContent` or passed to Leaflet as a DOM node, never as HTML. A Content
+Security Policy restricts scripts, styles, and images to this server, unpkg,
+and the OpenStreetMap tile server.
+
+## WebSockets
+
+| Endpoint | Receives |
+| --- | --- |
+| `ws://localhost:8080/api/v1/ws` | Every event |
+| `ws://localhost:8080/api/v1/devices/:id/ws` | Only events about device `:id` |
+
+```sh
+# Any WebSocket client works, for example websocat:
+websocat ws://localhost:8080/api/v1/ws
+```
+
+The first frame is always `{"type": "connected"}`. The subscription is active
+before that frame is sent, so every change committed after it is delivered.
+Clients that reconnect should reload state over REST once they receive
+`connected`. Every later frame is one JSON event, sent only after the
+database write has committed:
+
+| `type` | Sent when | Payload |
+| --- | --- | --- |
+| `device_created` | `POST /api/v1/devices` | `{"type": "device_created", "device": <device>}` |
+| `device_deleted` | `DELETE /api/v1/devices/:id` | `{"type": "device_deleted", "device_id": "<uuid>"}` |
+| `safe_zone_created` | `POST /api/v1/devices/:id/safe-zones` | `{"type": "safe_zone_created", "safe_zone": <safe zone>}` |
+| `safe_zone_deleted` | `DELETE /api/v1/devices/:id/safe-zones/:zone_id` | `{"type": "safe_zone_deleted", "device_id": "<uuid>", "safe_zone_id": "<uuid>"}` |
+| `telemetry` | `POST /api/v1/telemetry` | `{"type": "telemetry", "telemetry": {...}, "geofence_status": [...], "alerts_triggered": [...]}` |
+
+`<device>` and `<safe zone>` have the same shape as the REST responses. A
+`telemetry` event has exactly the same fields as the `POST /api/v1/telemetry`
+response, plus `type`. Deleting a device does not emit `safe_zone_deleted` for
+its zones; clients should drop them along with the device.
+
+Sending the text frame `ping` returns `{"type": "pong"}`, an application-level
+heartbeat for clients (like browsers) that cannot send protocol pings.
+Protocol-level ping frames are answered as usual. Other client frames are
+ignored.
+
+Handshake errors are returned as JSON before the upgrade:
+
+| Status | When |
+| --- | --- |
+| `400` | `:id` is not a valid UUID |
+| `404` | The device does not exist |
+| `405` | The method is not `GET` (`allow: GET`) |
+| `403` | The request has an `Origin` header that does not match its `Host` |
+| `426` | A plain HTTP request without `Upgrade: websocket` |
+
+The `Origin` check blocks cross-site WebSocket hijacking, because browsers do
+not apply CORS to WebSockets. Clients that send no `Origin` header, such as
+scripts and CLI tools, are allowed. A device-scoped socket stays open after its
+device is deleted; it just receives no further events.
+
+**How it works:** `pubsub.gleam` is an OTP actor registered under a name and
+started by the application supervisor before the HTTP server. Each WebSocket
+process subscribes itself with a filter: all devices, or one device. The actor
+monitors every subscriber. A connection's `on_close` unsubscribes it, and the
+monitor removes subscribers whose process exits for any other reason (even
+`kill`), so dead subscribers never accumulate. Each WebSocket also monitors the
+PubSub actor. If the actor crashes, the supervisor restarts it with an empty
+subscriber list, and open sockets close so clients reconnect and subscribe
+again. HTTP handlers keep working while the actor restarts; events published
+in that window are dropped with a warning.
+
 ## API reference
 
-All responses are JSON. Errors always use the shape `{"error": "message"}`.
+All API responses are JSON (only `/` and `/static/*` serve other content).
+Errors always use the shape `{"error": "message"}`.
 Timestamps are RFC 3339 strings and are returned in UTC.
 
 | Method | Path | Success | Errors |
 | --- | --- | --- | --- |
+| `GET` | `/` | 200 (live map HTML) | |
+| `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
 | `POST` | `/api/v1/devices` | 201 | 400, 409 (duplicate `hardware_id`), 415 |
 | `GET` | `/api/v1/devices` | 200 | |
@@ -105,6 +234,8 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/devices/:id/latest` | 200 | 400, 404 (unknown device or no telemetry) |
 | `GET` | `/api/v1/devices/:id/history` | 200 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/alerts` | 200 | 400, 404 |
+| `GET` | `/api/v1/ws` | 101 (WebSocket) | 403, 405, 426 |
+| `GET` | `/api/v1/devices/:id/ws` | 101 (WebSocket) | 400, 403, 404, 405, 426 |
 
 A known path called with the wrong method returns `405` with an `allow` header.
 Unknown paths return `404`. Request bodies must be sent with
@@ -286,16 +417,19 @@ backend/
 ├── Dockerfile                 # builder → test (opt-in) → runtime (erlang:28.4.1-alpine, non-root)
 ├── docker-compose.yml         # db (TimescaleDB + PostGIS) and api services
 ├── db/init/001_schema.sql     # idempotent schema
-├── scripts/simulate_collar.py # end-to-end simulator
+├── scripts/simulate_collar.py # end-to-end simulator (+ --verify-ws WebSocket checks)
+├── priv/static/               # live map: index.html, styles.css, app.js (Leaflet + OSM)
 ├── src/
-│   ├── pet_tracker.gleam      # entrypoint: config, supervision tree (pog pool + mist)
+│   ├── pet_tracker.gleam      # entrypoint: config, supervision tree (pog pool, PubSub, mist)
 │   └── pet_tracker/
 │       ├── config.gleam       # environment variables
 │       ├── domain/            # pure types, validation, JSON encoding, geofence state machine
 │       ├── db.gleam, db/      # parameterised SQL queries per table
 │       ├── ingest.gleam       # transactional telemetry + geofence pipeline
+│       ├── pubsub.gleam       # supervised PubSub actor: events, filters, subscriber monitors
+│       ├── ws.gleam           # WebSocket routes in front of wisp (mist.websocket)
 │       ├── web.gleam          # context, middleware, JSON helpers
-│       ├── router.gleam       # path/method dispatch
-│       └── handlers/          # one module per resource
+│       ├── router.gleam       # path/method dispatch, live map and static files
+│       └── handlers/          # one module per resource; publish events after writes
 └── test/                      # gleeunit unit tests
 ```

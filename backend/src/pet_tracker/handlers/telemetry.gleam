@@ -3,12 +3,11 @@ import gleam/list
 import gleam/time/timestamp
 import pet_tracker/db
 import pet_tracker/db/telemetry as telemetry_db
-import pet_tracker/domain/alert
-import pet_tracker/domain/geofence
 import pet_tracker/domain/query_params
 import pet_tracker/domain/telemetry
 import pet_tracker/domain/uuid
 import pet_tracker/ingest
+import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
 
@@ -20,19 +19,12 @@ pub fn create(request: Request, context: Context) -> Response {
     now: timestamp.system_time(),
   ))
   case ingest.ingest(context.db, point) {
-    Ok(ingested) ->
-      json.object([
-        #("telemetry", telemetry.to_json(ingested.telemetry)),
-        #(
-          "geofence_status",
-          json.array(ingested.geofence_status, geofence.status_to_json),
-        ),
-        #(
-          "alerts_triggered",
-          json.array(ingested.alerts_triggered, alert.to_json),
-        ),
-      ])
+    Ok(ingested) -> {
+      // The transaction has committed, so the point is safe to broadcast.
+      pubsub.publish(context.pubsub, pubsub.TelemetryIngested(ingested))
+      json.object(ingest.to_json_fields(ingested))
       |> web.json_response(201)
+    }
     Error(db.NotFound) -> web.not_found("Device not found")
     Error(db.Conflict) ->
       web.conflict(
