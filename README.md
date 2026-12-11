@@ -58,6 +58,52 @@ These are the main decisions to settle in Phase 1. Input is welcome (see [Contri
 - **App platform:** native versus cross-platform, and whether a web client should come first.
 - **Enclosure:** size, weight, ingress protection, collar attachment, and ease of manufacturing.
 
+## Research
+
+Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting.
+
+### Single-band GNSS power consumption and battery life
+
+In **continuous tracking mode (1 Hz)**, single-band (L1) GNSS receivers fall into two broad power tiers:
+
+- **Ultra-low-power / wearable class:** **6–30 mW**.
+- **Standard / older modules (or designs without an internal buck converter):** **65–120 mW**.
+
+#### Reference figures (datasheet typical, 1 Hz continuous tracking)
+
+| Receiver / Module | Supply | Typical Power | Notes |
+| --- | --- | --- | --- |
+| **Sony CXD5605** | 1.8 V | ~6 mW | Ultra-low-power L1 benchmark |
+| **u-blox MAX-M10S / MIA-M10Q** | 1.8 V / 3.0 V | ~16–30 mW | Integrated DC/DC; ~16 mW GPS-only up to ~25–30 mW with 4 constellations |
+| **u-blox NEO-M8N** | 3.0 V | ~69–90 mW | 23–30 mA depending on active constellations |
+| **Quectel LC76G** (Airoha AG3352) | 3.3 V | ~79–112 mW | 24–34 mA depending on variant and active constellations |
+
+#### Real-world power budget factors
+
+- **Concurrent constellations:** tracking 3–4 constellations (GPS + Galileo + BeiDou + GLONASS) improves urban/canopy fixes but typically increases draw by 30–60% over GPS-only.
+- **Active antennas:** an external active antenna or LNA adds ~10–30 mW; a passive antenna with an internal LNA avoids this overhead.
+- **Acquisition vs. tracking:** cold starts and weak indoor signals draw more power than open-sky continuous tracking.
+- **Regulation losses:** powering a 1.8 V GNSS chip from a 3.7 V LiPo through an LDO wastes ~50% of the energy as heat; power budgets should be calculated at the battery, using a buck converter (or a module with one integrated).
+
+#### Estimated battery life (GNSS only, continuous tracking)
+
+Assuming a **3.7 V LiPo** and **~85% effective usable energy** (accounting for DC/DC efficiency and usable battery capacity):
+
+| LiPo Battery | Usable Energy (~85%) | ~6 mW GNSS | ~25 mW GNSS | ~85 mW GNSS |
+| --- | --- | --- | --- | --- |
+| **300 mAh** (cats / small dogs) | ~940 mWh | ~6.5 days (157 h) | ~1.6 days (38 h) | ~11 h |
+| **500 mAh** (medium collar) | ~1570 mWh | ~11 days (262 h) | ~2.6 days (63 h) | ~18.5 h |
+| **1000 mAh** (medium / large dogs) | ~3150 mWh | ~22 days (524 h) | ~5.2 days (126 h) | ~1.5 days (37 h) |
+
+#### Full-system takeaway
+
+In a real collar (e.g. a **500 mAh** LiPo with a **~25 mW** GNSS receiver), the MCU and wireless radio significantly reduce continuous runtime:
+
+- **Continuous tracking + LoRaWAN** (reporting every 30–60 s, ~30–35 mW total): **~45–50 h (~2 days)**.
+- **Continuous tracking + LTE-M / NB-IoT** (reporting every 30–60 s, ~45–75 mW total): **~20–35 h (~1–1.5 days)**.
+
+To achieve multi-day or multi-week battery life, the collar should default to **duty-cycled tracking** (sleeping at <0.5 mW when stationary via an accelerometer or at home via known Wi-Fi/BLE, and taking periodic hot fixes every 1–5 min while moving, averaging ~2–8 mW → **~1–3 weeks** on 500 mAh) and reserve continuous 1 Hz tracking for an on-demand **live / lost-pet mode**.
+
 ## Planned features
 
 - **Real-time GPS tracking:** live position on a map with a configurable reporting interval.
