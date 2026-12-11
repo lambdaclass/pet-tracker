@@ -58,51 +58,34 @@ These are the main decisions to settle in Phase 1. Input is welcome (see [Contri
 - **App platform:** native versus cross-platform, and whether a web client should come first.
 - **Enclosure:** size, weight, ingress protection, collar attachment, and ease of manufacturing.
 
-## Research
+## Hardware research
 
-Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting.
+Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting. For the full analysis—including datasheet power tables, battery-life math, regional cellular caveats, antenna/enclosure constraints, and prototyping dev kits—see [docs/hardware-research.md](docs/hardware-research.md).
 
-### Single-band GNSS power consumption and battery life
+### Target collar constraints
 
-In **continuous tracking mode (1 Hz)**, single-band (L1) GNSS receivers fall into two broad power tiers:
+- **Weight & size:** ~25–45 g total (narrow PCB <= 25–30 mm wide to sit cleanly along the collar strap).
+- **Battery:** single-cell 3.7 V LiPo, typically 300 mAh (cats / small dogs) to 500–1000 mAh (medium / large dogs).
+- **Durability:** IP67/IP68 weatherproofing, sealed charging (magnetic pogo pins or gasketed port), and shock resistance.
 
-- **Ultra-low-power / wearable class:** **6–30 mW**.
-- **Standard / older modules (or designs without an internal buck converter):** **65–120 mW**.
+### Connectivity candidates
 
-#### Reference figures (datasheet typical, 1 Hz continuous tracking)
-
-| Receiver / Module | Supply | Typical Power | Notes |
-| --- | --- | --- | --- |
-| **Sony CXD5605** | 1.8 V | ~6 mW | Ultra-low-power L1 benchmark |
-| **u-blox MAX-M10S / MIA-M10Q** | 1.8 V / 3.0 V | ~16–30 mW | Integrated DC/DC; ~16 mW GPS-only up to ~25–30 mW with 4 constellations |
-| **u-blox NEO-M8N** | 3.0 V | ~69–90 mW | 23–30 mA depending on active constellations |
-| **Quectel LC76G** (Airoha AG3352) | 3.3 V | ~79–112 mW | 24–34 mA depending on variant and active constellations |
-
-#### Real-world power budget factors
-
-- **Concurrent constellations:** tracking 3–4 constellations (GPS + Galileo + BeiDou + GLONASS) improves urban/canopy fixes but typically increases draw by 30–60% over GPS-only.
-- **Active antennas:** an external active antenna or LNA adds ~10–30 mW; a passive antenna with an internal LNA avoids this overhead.
-- **Acquisition vs. tracking:** cold starts and weak indoor signals draw more power than open-sky continuous tracking.
-- **Regulation losses:** powering a 1.8 V GNSS chip from a 3.7 V LiPo through an LDO wastes ~50% of the energy as heat; power budgets should be calculated at the battery, using a buck converter (or a module with one integrated).
-
-#### Estimated battery life (GNSS only, continuous tracking)
-
-Assuming a **3.7 V LiPo** and **~85% effective usable energy** (accounting for DC/DC efficiency and usable battery capacity):
-
-| LiPo Battery | Usable Energy (~85%) | ~6 mW GNSS | ~25 mW GNSS | ~85 mW GNSS |
+| Option | Reference hardware | Power & footprint | Coverage & recurring cost | Main trade-off |
 | --- | --- | --- | --- | --- |
-| **300 mAh** (cats / small dogs) | ~940 mWh | ~6.5 days (157 h) | ~1.6 days (38 h) | ~11 h |
-| **500 mAh** (medium collar) | ~1570 mWh | ~11 days (262 h) | ~2.6 days (63 h) | ~18.5 h |
-| **1000 mAh** (medium / large dogs) | ~3150 mWh | ~22 days (524 h) | ~5.2 days (126 h) | ~1.5 days (37 h) |
+| **LTE-M / NB-IoT** | Nordic nRF9151 SiP (MCU + modem + GNSS) | Best (~2.7 uA PSM, single-chip) | Strong in US/EU; fragmented roaming in LATAM | Best efficiency and size where LTE-M is verified, but global IoT SIM roaming is uneven in South America. |
+| **LTE Cat-1 bis** | Quectel EG800Q / EG915U, u-blox LENA-R8, SIMCom A7670 + external MCU | Moderate (~60 uA–1 mA sleep, higher TX peaks) | Works on standard 4G LTE towers worldwide | Universal coverage (including LATAM with local or global SIMs) without depending on LTE-M rollout or 2G. |
+| **LoRa / LoRaWAN** | Semtech SX1262 or LR1110 + nRF52840 | Ultra-low (<2 uA sleep) | No SIM or carrier plan | Depends on gateway coverage or a dedicated receiver; unsuitable as the sole radio in most cities. |
+| **BLE / Wi-Fi scan** *(companion)* | nRF52840 / nRF5340 / nRF7002 | Very low (passive scan) | Short range (home / owner proximity) | Detects "at home" to keep GNSS and cellular off, plus enables last-meter finding (RSSI + buzzer/LED). |
 
-#### Full-system takeaway
+### Power & tracking strategy
 
-In a real collar (e.g. a **500 mAh** LiPo with a **~25 mW** GNSS receiver), the MCU and wireless radio significantly reduce continuous runtime:
+Continuous 1 Hz GNSS tracking (~6–30 mW for wearable-class L1 receivers, ~65–120 mW for older modules) combined with cellular reporting limits a 500 mAh LiPo to roughly **1–1.5 days** (~2 days over LoRaWAN). To reach **1–3+ weeks** of battery life, the collar should default to **duty-cycled tracking**—sleeping at <0.5 mW when stationary (via an ultra-low-power accelerometer) or at home (via known Wi-Fi/BLE), taking periodic A-GNSS hot fixes while moving—and reserve continuous tracking for an on-demand **live / lost-pet mode**.
 
-- **Continuous tracking + LoRaWAN** (reporting every 30–60 s, ~30–35 mW total): **~45–50 h (~2 days)**.
-- **Continuous tracking + LTE-M / NB-IoT** (reporting every 30–60 s, ~45–75 mW total): **~20–35 h (~1–1.5 days)**.
+### Phase 2 prototyping paths
 
-To achieve multi-day or multi-week battery life, the collar should default to **duty-cycled tracking** (sleeping at <0.5 mW when stationary via an accelerometer or at home via known Wi-Fi/BLE, and taking periodic hot fixes every 1–5 min while moving, averaging ~2–8 mW → **~1–3 weeks** on 500 mAh) and reserve continuous 1 Hz tracking for an on-demand **live / lost-pet mode**.
+- **LTE-M + GNSS + Wi-Fi/BLE:** Nordic Thingy:91 X or nRF9151 DK.
+- **LTE Cat-1 bis (immediate 4G testing in LATAM/global):** Quectel EG915U or SIMCom A7670SA dev board + u-blox MAX-M10S + nRF52840 / ESP32-C6.
+- **LoRa / modular:** RAKwireless WisBlock (RAK4631 + GNSS + accelerometer).
 
 ## Planned features
 
