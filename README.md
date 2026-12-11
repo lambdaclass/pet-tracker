@@ -6,13 +6,13 @@ Open-source hardware and app for real-time GPS pet tracking.
 
 ## Why
 
-Most GPS pet trackers on the market are closed systems: proprietary hardware, opaque firmware, a cloud service you cannot run yourself, and a monthly subscription required for the device to do anything useful. If the vendor changes its pricing or shuts down its servers, the tracker stops working. Meanwhile, your pet's location history, which is effectively a map of where you live and walk every day, sits on someone else's infrastructure.
+Most GPS pet trackers on the market are closed systems: proprietary hardware, opaque firmware, a closed cloud service you cannot inspect, and a monthly subscription required for the device to do anything useful. If the vendor changes its pricing or shuts down its servers, the tracker stops working. Meanwhile, your pet's location history, which is effectively a map of where you live and walk every day, sits on someone else's infrastructure.
 
 pet-tracker aims to be an open alternative:
 
 - **Transparent:** schematics, PCB layouts, enclosure files, firmware, backend, and app are all published as open source.
-- **Privacy-first:** location data belongs to the owner. The backend is designed to be self-hosted, so your data never has to leave infrastructure you control.
-- **No lock-in:** open protocols and data formats, no mandatory subscription, and no dependency on a single vendor's cloud.
+- **Privacy-first:** location data belongs to the owner. The backend code that stores and processes it is open source and open to review.
+- **No lock-in:** open protocols, open data formats, and an open-source backend keep your data portable, with no mandatory subscription.
 - **Hackable:** built to be understood, repaired, modified, and extended.
 
 ## Architecture
@@ -31,7 +31,7 @@ flowchart LR
         mcu --> radio
     end
 
-    backend["Backend / telemetry service (self-hostable)"]
+    backend["Backend / telemetry service"]
     app["Companion app"]
 
     radio -- "position + device telemetry" --> backend
@@ -44,7 +44,7 @@ flowchart LR
 | --- | --- |
 | **Collar hardware** | Small, lightweight, weather-resistant device worn on the collar. Combines a GNSS receiver, microcontroller, wireless radio, battery, and charging circuitry. |
 | **Firmware** | Acquires position fixes, manages power states, buffers data while offline, and reports location and device telemetry (battery level, signal quality) to the backend. |
-| **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Designed to be self-hosted. |
+| **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Hosted by the project, with an open-source codebase. |
 | **Companion app** | Shows live location and history on a map, manages safe zones, delivers notifications, and configures the device. |
 
 ### Open design questions
@@ -66,7 +66,7 @@ These are the main decisions to settle in Phase 1. Input is welcome (see [Contri
 - **Power-efficient design:** duty cycling, low-power sleep states, and adaptive reporting (for example, reporting less often while the pet is at rest) to maximize battery life.
 - **Battery monitoring:** battery level reporting and low-battery alerts.
 - **Open hardware:** schematics, PCB layout, bill of materials, and enclosure design files published alongside the code.
-- **Self-hostable backend:** run the full stack on your own server, with no third-party cloud required.
+- **Open-source backend:** hosted by the project for convenience, with the full server codebase published openly.
 - **No mandatory subscription:** no vendor subscription is required to use the device or software. If a cellular radio is chosen, you would still need a data plan from a carrier of your choice.
 
 ## Roadmap
@@ -91,7 +91,7 @@ These are the main decisions to settle in Phase 1. Input is welcome (see [Contri
 - [ ] Implement telemetry ingestion and storage
 - [ ] Implement geofencing and alerting
 - [ ] Build the companion app: live map, location history, safe zone management, and notifications
-- [ ] Provide a documented self-hosted deployment
+- [ ] Deploy and operate the hosted backend service
 
 ### Phase 4: Field testing, enclosure, and initial release
 
